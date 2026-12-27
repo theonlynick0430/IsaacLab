@@ -567,6 +567,7 @@ class NewtonManager(PhysicsManager):
         if kinds == backend.solver_observables.kinds:
             return
         backend.solver_observables = backend.solver_observables.select(kinds) if kinds else None
+        backend.select_state_observables()
         diagnostic = (
             backend.solver_ops.diagnostic_kinds & backend.solver.supported_observables
             if self._cfg.debug_mode

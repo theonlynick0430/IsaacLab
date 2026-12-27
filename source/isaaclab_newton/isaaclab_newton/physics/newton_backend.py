@@ -49,6 +49,9 @@ logger = logging.getLogger(__name__)
 SiteEntry = tuple[int, None] | tuple[None, list[list[int]]]
 """Resolved site: ``(global_shape_index, None)`` for a global site, or ``(None, per_world_indices)``."""
 
+_STATE_OBSERVABLE_KINDS = frozenset({SolverBase.ObservableKind.MASS_MATRIX, SolverBase.ObservableKind.GENERALIZED_BIAS})
+"""Solver observables that describe a state rather than the step that produced it; the solver's forward updates them."""
+
 
 @cache
 def _make_flag_worlds_and_articulations(num_articulations: int, masked: bool) -> wp.Kernel:
@@ -474,6 +477,8 @@ class NewtonBackend:
         """Run after each solve, before output-state swapping and force clearing."""
         self.solver_observables: SolverBase.Observables | None = None
         """Consumer-requested outputs populated by every substep, or ``None``."""
+        self.state_observables: SolverBase.Observables | None = None
+        """State observables of :attr:`solver_observables`, which the solver's forward also refreshes, or ``None``."""
         self.step_observables: SolverBase.Observables | None = None
         """Consumer and diagnostic outputs populated by every substep, or ``None``."""
         self.post_step_callbacks: list[Callable[[], None]] = []
@@ -501,6 +506,7 @@ class NewtonBackend:
             self.solver = self.solver_ops = self.collision_pipeline = self.contacts = self.contact_observables = None
             self.actuators = None
             self.staged_body_f = self.capture = self.solver_observables = self.step_observables = None
+            self.state_observables = None
             self.post_solver_substep_callbacks = []
             self.graphs = {}
             self.contact_sensors, self.imu_sensors = {}, []
@@ -558,6 +564,7 @@ class NewtonBackend:
             requested.update(SensorContact.solver_observable_kinds)
         outputs = solver.observables(requested, contacts=self.contacts) if requested else None
         self.solver_observables = outputs.select(observable_kinds) if observable_kinds else None
+        self.select_state_observables()
         self.step_observables = outputs.select(step_kinds) if step_kinds else None
         if diagnostic:
             ops.init_diagnostics(self.step_observables)
@@ -567,7 +574,11 @@ class NewtonBackend:
         callbacks, self.solver_init_callbacks = self.solver_init_callbacks, []
         for callback in callbacks:
             callback()
-        ops.eval_fk(state_0, None, None)
+        if self.state_observables is None:
+            ops.eval_fk(state_0, None, None)
+        else:
+            # published state observables are current from initialization on, before the first step
+            ops.forward(state_0, self.state_observables, None)
         self.capture = None
         if self.cfg.use_cuda_graph:
             if ops.supports_capture():
@@ -631,24 +642,42 @@ class NewtonBackend:
         )
 
     def forward(self) -> None:
-        """Reset solver internals and evaluate FK for the flagged worlds and articulations, then clear the flags."""
+        """Reset solver internals and evaluate FK for the flagged worlds and articulations, then clear the flags.
+
+        When state observables are requested, the solver's forward replaces FK for the flagged worlds, so the
+        published values describe the written state. A queued model change then also runs it, for every world.
+        """
+        model_changed = bool(self.model_changes)
         self.notify_model_changes()
-        if not (self.kinematics_dirty or self.transforms_may_change_on_graph_replay):
+        state_observables = self.state_observables
+        refresh_all = model_changed and state_observables is not None
+        if not (self.kinematics_dirty or self.transforms_may_change_on_graph_replay or refresh_all):
             return
         ops, state = self.solver_ops, self.state_0
         if ops is None:
             raise RuntimeError("Newton state was authored before the solver was initialized (init_solver).")
         ops.reset(state, self.world_mask)
-        ops.eval_fk(state, self.world_mask, self.fk_mask)
+        if state_observables is None:
+            ops.eval_fk(state, self.world_mask, self.fk_mask)
+        else:
+            ops.forward(state, state_observables, None if refresh_all else self.world_mask)
         self.fk_mask.zero_()
         self.world_mask.zero_()
         self.kinematics_dirty = False
         self.timestamp += 1
 
+    def select_state_observables(self) -> None:
+        """Select :attr:`state_observables` from :attr:`solver_observables`; call after replacing the latter."""
+        observables = self.solver_observables
+        kinds = _STATE_OBSERVABLE_KINDS & observables.kinds if observables is not None else frozenset()
+        self.state_observables = observables.select(kinds) if kinds else None
+
     def notify_model_changes(self) -> None:
         """Notify the solver of the queued model-property changes once, combining their categories.
 
-        Inside an enclosing graph capture, the refresh is recorded and runs on every replay.
+        Inside an enclosing graph capture, the refresh is recorded and runs on every replay. With state observables
+        requested, the recorded refresh also runs the solver's forward for every world, which :meth:`forward` runs
+        after the notification outside a capture.
         """
         if not self.model_changes:
             return
@@ -661,6 +690,8 @@ class NewtonBackend:
             flags |= change
         with wp.ScopedDevice(self.device):
             self.solver.notify_model_changed(flags)
+            if self.device.is_capturing and self.state_observables is not None:
+                self.solver_ops.forward(self.state_0, self.state_observables, None)
         self.model_changes.clear()
 
     def activate_actuators(self) -> None:

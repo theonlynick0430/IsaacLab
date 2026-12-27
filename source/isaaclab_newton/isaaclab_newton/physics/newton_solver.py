@@ -266,6 +266,14 @@ class NewtonSolver:
         """Update body state from the joint coordinates of the masked articulations; ``None`` selects everything."""
         eval_fk(self.native.model, state.joint_q, state.joint_qd, state, fk_mask)
 
+    def forward(self, state: State, observables: SolverBase.Observables, world_mask: wp.array | None) -> None:
+        """Update body state, the requested state observables and carried solver data from the joint state of the
+        worlds of a ``(world_count + 1,)`` mask, without advancing time; ``None`` selects every world.
+
+        Replaces :meth:`eval_fk` when state observables are requested; see :meth:`newton.solvers.SolverBase.forward`.
+        """
+        self.native.forward(state, observables, world_mask=world_mask)
+
     def check_step(self, debug: bool) -> None:
         """Raise asynchronous solver failures after completed work, and log diagnostics when ``debug`` is set."""
 
