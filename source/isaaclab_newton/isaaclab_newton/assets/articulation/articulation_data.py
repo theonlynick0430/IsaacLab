@@ -993,14 +993,43 @@ class ArticulationData(BaseArticulationData):
     def mass_matrix(self) -> ProxyArray:
         """See :attr:`isaaclab.assets.BaseArticulationData.mass_matrix`.
 
-        Newton implementation: ``eval_mass_matrix`` (writes the model-wide buffer) then a
-        gather kernel extracts this view's rows.
+        Newton implementation: with :attr:`~isaaclab.assets.ArticulationCfg.enable_dynamics`, gathers this view's rows
+        of the mass matrix the solver publishes for the state each step or forward leaves behind. Otherwise
+        ``eval_mass_matrix`` writes the model-wide buffer first.
         """
-        # eval_jacobian / eval_mass_matrix read ``state.body_q``; refresh FK if stale.
+        # the published matrix and eval_mass_matrix both follow ``state.joint_q``: refresh after a manual write.
         # Matches the convention in ``body_link_pose_w`` — Python-guarded lazy refresh.
         self._update_body_state()
-        self._create_jacobian_buffers()
         if self._mass_matrix_ta is None:
+            num_dofs = self._num_joints + self._num_base_dofs
+            self._mass_matrix_ta = ProxyArray(
+                wp.empty((self._num_instances, num_dofs, num_dofs), dtype=wp.float32, device=self.device)
+            )
+        mass_matrix = self._mass_matrix_ta.warp
+        source = self._sim_bind_mass_matrix
+        if source is None:
+            source = self._eval_mass_matrix()
+        joint_ordering = self.joint_ordering
+        self._read_launch_cache.launch(
+            ("mass_matrix", source.ptr),
+            wp.launch,
+            articulation_kernels.gather_mass_matrix_rows,
+            dim=mass_matrix.shape,
+            inputs=[
+                source,
+                self._jacobian_view_art_ids,
+                joint_ordering.user_to_backend if joint_ordering is not None else None,
+                self._num_base_dofs,
+                joint_ordering is not None,
+            ],
+            outputs=[mass_matrix],
+        )
+        return self._mass_matrix_ta
+
+    def _eval_mass_matrix(self) -> wp.array:
+        """Evaluate the model-wide mass-matrix buffer at :attr:`NewtonBackend.state_0` and return it."""
+        self._create_jacobian_buffers()
+        if self._mass_matrix_full_buf is None:
             model = self._root_view.model
             self._mass_matrix_full_buf = wp.zeros(
                 (model.articulation_count, model.max_dofs_per_articulation, model.max_dofs_per_articulation),
@@ -1008,11 +1037,6 @@ class ArticulationData(BaseArticulationData):
                 device=self.device,
             )
             self._mass_matrix_body_I_s_buf = wp.zeros(model.body_count, dtype=wp.spatial_matrix, device=self.device)
-            num_dofs = self._num_joints + self._num_base_dofs
-            self._mass_matrix_ta = ProxyArray(
-                wp.empty((self._num_instances, num_dofs, num_dofs), dtype=wp.float32, device=self.device)
-            )
-        mass_matrix = self._mass_matrix_ta.warp
         # eval_mass_matrix treats ``J`` as an input (skips its own jacobian compute when
         # provided), so we must populate the scratch first via eval_jacobian. Reusing
         # ``_jacobian_buf_flat`` (same shape) avoids a second allocation. Buffers are
@@ -1026,22 +1050,7 @@ class ArticulationData(BaseArticulationData):
             body_I_s=self._mass_matrix_body_I_s_buf,
             joint_S_s=self._joint_S_s_buf,
         )
-        joint_ordering = self.joint_ordering
-        self._read_launch_cache.launch(
-            "mass_matrix",
-            wp.launch,
-            articulation_kernels.gather_mass_matrix_rows,
-            dim=mass_matrix.shape,
-            inputs=[
-                self._mass_matrix_full_buf,
-                self._jacobian_view_art_ids,
-                joint_ordering.user_to_backend if joint_ordering is not None else None,
-                self._num_base_dofs,
-                joint_ordering is not None,
-            ],
-            outputs=[mass_matrix],
-        )
-        return self._mass_matrix_ta
+        return self._mass_matrix_full_buf
 
     @property
     def gravity_compensation_forces(self) -> ProxyArray:
@@ -1080,6 +1089,8 @@ class ArticulationData(BaseArticulationData):
             dim=gravity_force.shape,
             inputs=[
                 self._gravity_force_full_buf,
+                None,
+                False,
                 self._jacobian_view_art_ids,
                 model.articulation_start,
                 model.joint_qd_start,
@@ -1091,6 +1102,56 @@ class ArticulationData(BaseArticulationData):
             device=self.device,
         )
         return self._gravity_compensation_forces_ta
+
+    @property
+    def generalized_bias_forces(self) -> ProxyArray:
+        """See :attr:`isaaclab.assets.BaseArticulationData.generalized_bias_forces`.
+
+        Newton implementation: with :attr:`~isaaclab.assets.ArticulationCfg.enable_dynamics`, gathers this view's DoF
+        segment of the generalized bias the solver publishes for the state each step or forward leaves behind.
+        Otherwise ``eval_inverse_dynamics_passive`` writes the model-wide gravity and Coriolis forces first, and the
+        gather adds them.
+        """
+        # the published bias and eval_inverse_dynamics_passive both follow the joint state: refresh after a write.
+        self._update_body_state()
+        if self._generalized_bias_forces_ta is None:
+            self._generalized_bias_forces_ta = ProxyArray(
+                wp.empty(
+                    (self._num_instances, self._num_joints + self._num_base_dofs), dtype=wp.float32, device=self.device
+                )
+            )
+        bias = self._generalized_bias_forces_ta.warp
+        model = self._root_view.model
+        source, addend = self._sim_bind_generalized_bias, None
+        if source is None:
+            if self._bias_gravity_full_buf is None:
+                self._bias_gravity_full_buf = wp.zeros(model.joint_dof_count, dtype=wp.float32, device=self.device)
+                self._bias_coriolis_full_buf = wp.zeros(model.joint_dof_count, dtype=wp.float32, device=self.device)
+            # like ``gravity_compensation_forces``: Newton takes its RNEA scratch from Warp's stream-ordered mempool
+            self._root_view.eval_inverse_dynamics_passive(
+                self._backend_manager.backend.state_0,
+                gravity_force=self._bias_gravity_full_buf,
+                coriolis_force=self._bias_coriolis_full_buf,
+            )
+            source, addend = self._bias_gravity_full_buf, self._bias_coriolis_full_buf
+        wp.launch(
+            articulation_kernels.gather_dof_force_rows,
+            dim=bias.shape,
+            inputs=[
+                source,
+                addend,
+                addend is not None,
+                self._jacobian_view_art_ids,
+                model.articulation_start,
+                model.joint_qd_start,
+                self.joint_ordering.user_to_backend if self.has_joint_ordering else None,
+                self._num_base_dofs,
+                self.has_joint_ordering,
+            ],
+            outputs=[bias],
+            device=self.device,
+        )
+        return self._generalized_bias_forces_ta
 
     """
     Joint state properties.
@@ -1550,10 +1611,16 @@ class ArticulationData(BaseArticulationData):
         return self._body_com_quat_b_ta
 
     def _bind_solver(self) -> None:
-        """Bind the requested joint wrench after solver outputs have been allocated."""
+        """Bind the requested joint wrench and joint-space dynamics after solver outputs have been allocated."""
         observables = self._backend_manager.get_solver_observables()
-        if observables is not None and observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F):
+        if observables is None:
+            return
+        if observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F):
             self._sim_bind_body_parent_f = self._root_view.get_attribute("body_parent_f", observables)[:, 0]
+        if observables.is_requested(SolverBase.ObservableKind.MASS_MATRIX):
+            self._sim_bind_mass_matrix = observables.mass_matrix
+        if observables.is_requested(SolverBase.ObservableKind.GENERALIZED_BIAS):
+            self._sim_bind_generalized_bias = observables.generalized_bias
 
     def _create_simulation_bindings(self) -> None:
         """Create simulation bindings for the root data.
@@ -1603,6 +1670,9 @@ class ArticulationData(BaseArticulationData):
         )
         self._sim_bind_body_external_wrench = self._root_view.get_attribute("body_f", state)[:, 0]
         self._sim_bind_body_parent_f = None
+        # model-wide solver-published dynamics, bound by _bind_solver when ArticulationCfg.enable_dynamics requests them
+        self._sim_bind_mass_matrix: wp.array | None = None
+        self._sim_bind_generalized_bias: wp.array | None = None
         # -- joint properties
         if self._num_joints > 0:
             self._sim_bind_joint_pos_limits_lower = self._root_view.get_attribute("joint_limit_lower", model)[:, 0]
@@ -1813,6 +1883,8 @@ class ArticulationData(BaseArticulationData):
         self._jacobian_buf_flat: wp.array | None = None
         self._mass_matrix_full_buf: wp.array | None = None
         self._gravity_force_full_buf: wp.array | None = None
+        self._bias_gravity_full_buf: wp.array | None = None
+        self._bias_coriolis_full_buf: wp.array | None = None
         # Empty memory pre-allocations
         self._root_link_lin_vel_b = None
         self._root_link_ang_vel_b = None
@@ -1849,6 +1921,7 @@ class ArticulationData(BaseArticulationData):
         self._body_link_jacobian_w_ta: ProxyArray | None = None
         self._mass_matrix_ta: ProxyArray | None = None
         self._gravity_compensation_forces_ta: ProxyArray | None = None
+        self._generalized_bias_forces_ta: ProxyArray | None = None
 
         # -- deprecated state properties (lazy); type annotations declared once here
         self._root_state_w_ta: ProxyArray | None = None

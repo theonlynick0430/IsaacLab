@@ -66,6 +66,15 @@ class ArticulationCfg(AssetBaseCfg):
     Read them through :attr:`ArticulationData.body_joint_wrench`.
     """
 
+    enable_dynamics: bool = False
+    """Request the joint-space mass matrix and generalized bias forces from the solver before simulation startup.
+
+    Newton uses this to request the solver's ``MASS_MATRIX`` and ``GENERALIZED_BIAS`` observables, which describe the
+    state each step or forward leaves behind, so that :attr:`ArticulationData.mass_matrix` and
+    :attr:`ArticulationData.generalized_bias_forces` read them instead of evaluating them. Without it, both accessors
+    evaluate the dynamics on demand. It is unnecessary for PhysX and OVPhysX.
+    """
+
     soft_joint_pos_limit_factor: float = 1.0
     """Fraction specifying the range of joint position limits (parsed from the asset) to use. Defaults to 1.0.
 

@@ -788,6 +788,8 @@ def gather_mass_matrix_rows(
 @wp.kernel
 def gather_dof_force_rows(
     src: wp.array(dtype=wp.float32),
+    addend: wp.array(dtype=wp.float32),
+    has_addend: bool,
     art_ids: wp.array(dtype=wp.int32),
     articulation_start: wp.array(dtype=wp.int32),
     joint_qd_start: wp.array(dtype=wp.int32),
@@ -811,6 +813,9 @@ def gather_dof_force_rows(
 
     Args:
         src: Input flat DoF buffer. Shape is (model.joint_dof_count,).
+        addend: Optional second flat DoF buffer added to ``src`` (e.g. the Coriolis force next to the gravity
+            force). Shape is (model.joint_dof_count,).
+        has_addend: Whether ``addend`` is provided.
         art_ids: Model-level articulation indices owned by this view. Shape is
             (num_instances,).
         articulation_start: First joint index of each model articulation
@@ -833,8 +838,11 @@ def gather_dof_force_rows(
     if has_joint_ordering and user_dof >= num_base_dofs:
         backend_dof = num_base_dofs + joint_user_to_backend[user_dof - num_base_dofs]
 
-    dof_start = joint_qd_start[articulation_start[art_ids[i]]]
-    dst[i, user_dof] = src[dof_start + backend_dof]
+    index = joint_qd_start[articulation_start[art_ids[i]]] + backend_dof
+    value = src[index]
+    if has_addend:
+        value += addend[index]
+    dst[i, user_dof] = value
 
 
 """

@@ -162,8 +162,14 @@ class Articulation(BaseArticulation):
         """
         super().__init__(cfg)
 
+        kinds = []
         if cfg.enable_joint_wrench:
-            self._backend_manager.request_solver_observables(SolverBase.ObservableKind.BODY_PARENT_F, owner=self)
+            kinds.append(SolverBase.ObservableKind.BODY_PARENT_F)
+        if cfg.enable_dynamics:
+            kinds += [SolverBase.ObservableKind.MASS_MATRIX, SolverBase.ObservableKind.GENERALIZED_BIAS]
+        if kinds:
+            # one request per owner: a later request replaces the earlier one
+            self._backend_manager.request_solver_observables(*kinds, owner=self)
 
         sim_ctx = SimulationContext.instance()
         self._sim_cfg = sim_ctx.cfg if sim_ctx is not None else None

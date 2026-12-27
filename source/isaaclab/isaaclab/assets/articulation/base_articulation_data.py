@@ -994,6 +994,21 @@ class BaseArticulationData(ABC):
         """
         raise NotImplementedError(f"{type(self).__name__} does not implement gravity_compensation_forces.")
 
+    @property
+    @leapp_tensor_semantics(kind="state/joint/generalized_bias")
+    def generalized_bias_forces(self) -> ProxyArray:
+        """Per-env generalized bias forces ``C(q, q_dot) q_dot + g(q)`` in joint space.
+
+        Shape: ``(num_instances, num_joints + num_base_dofs)``, dtype ``wp.float32``
+        [N·m or N, per DoF type]. DoF-axis convention matches :attr:`mass_matrix`.
+
+        The bias is the Coriolis, centrifugal and gravity term in
+        ``M(q) q_ddot + C(q, q_dot) q_dot + g(q) = tau``: the joint forces that hold the
+        current state at zero joint acceleration with no external load. It excludes
+        applied joint forces, joint springs and dampers, drives, limits and contacts.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not implement generalized_bias_forces.")
+
     ##
     # Joint state properties.
     ##
