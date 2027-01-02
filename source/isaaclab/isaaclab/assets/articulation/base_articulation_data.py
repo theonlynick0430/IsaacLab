@@ -979,6 +979,29 @@ class BaseArticulationData(ABC):
         raise NotImplementedError(f"{type(self).__name__} does not implement mass_matrix.")
 
     @property
+    @leapp_tensor_semantics(kind="state/joint/coriolis_matrix")
+    def coriolis_matrix(self) -> ProxyArray:
+        """Per-env Coriolis matrix ``C(q, q_dot)`` in joint space.
+
+        Shape: ``(num_instances, num_joints + num_base_dofs, num_joints + num_base_dofs)``,
+        dtype ``wp.float32`` [kg·m²/s, kg·m/s or kg/s, per DoF type]. Layout and DoF order match
+        :attr:`mass_matrix`, floating-base DoFs first.
+
+        ``C(q, q_dot)`` is the Coriolis and centrifugal matrix in
+        ``M(q) q_ddot + C(q, q_dot) q_dot + g(q) = tau``, so
+        ``C q_dot + gravity_compensation_forces = generalized_bias_forces``. With the world-frame
+        Jacobians ``J_v`` of each body's COM velocity and ``J_w`` of its angular velocity ``w``, its
+        mass ``m`` and rotational inertia ``I`` about the COM in world axes,
+
+        ``C = sum_bodies m J_v^T J_v_dot + J_w^T (I J_w_dot + B J_w)``, with
+        ``B = ([w]x I - I [w]x - [I w]x) / 2``.
+
+        ``M_dot - 2 C`` is skew-symmetric, and for chains of one-DoF joints ``C`` is the
+        Christoffel-symbol matrix of :attr:`mass_matrix`. The joint armature does not enter.
+        """
+        raise NotImplementedError("coriolis_matrix is supported only by the Newton backend (isaaclab_newton)")
+
+    @property
     @leapp_tensor_semantics(kind="state/joint/gravity_compensation")
     def gravity_compensation_forces(self) -> ProxyArray:
         """Per-env gravity compensation torques ``g(q)`` in joint space.
