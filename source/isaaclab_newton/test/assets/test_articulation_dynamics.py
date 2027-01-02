@@ -70,9 +70,10 @@ _SOLVERS = [pytest.param(MJWarpSolverCfg, id="mjwarp"), pytest.param(SteelSolver
 _FD_STEP = 2.0e-2
 """Central-difference step along the motion [s]."""
 
-_FD_TOL = 1e-3
-"""Error bound of a finite-difference check, relative to the scale of the checked terms; the skew-symmetry residual of
-an exact ``C`` is below 2e-5 of that scale here."""
+_FD_TOL = 3e-3
+"""Error bound of a finite-difference check, relative to the scale of the checked terms. At ``_FD_STEP`` the
+float32 ``mass_matrix`` differences leave a skew-symmetry residual of about 1e-3 of that scale; smaller steps raise it
+(round-off) and larger ones too (truncation)."""
 
 
 def _articulation_cfgs(**dynamics) -> dict[str, ArticulationCfg]:
