@@ -1053,6 +1053,47 @@ class ArticulationData(BaseArticulationData):
         return self._mass_matrix_full_buf
 
     @property
+    def coriolis_matrix(self) -> ProxyArray:
+        """See :attr:`isaaclab.assets.BaseArticulationData.coriolis_matrix`.
+
+        Newton implementation: ``eval_coriolis_matrix`` writes the model-wide buffer, then the gather of
+        :attr:`mass_matrix` extracts this view's rows.
+        """
+        # eval_coriolis_matrix reads ``state.body_q``; refresh FK if stale.
+        self._update_body_state()
+        if self._coriolis_matrix_ta is None:
+            model = self._root_view.model
+            num_dofs = self._num_joints + self._num_base_dofs
+            self._coriolis_matrix_full_buf = wp.zeros(
+                (model.articulation_count, model.max_dofs_per_articulation, model.max_dofs_per_articulation),
+                dtype=wp.float32,
+                device=self.device,
+            )
+            self._coriolis_matrix_ta = ProxyArray(
+                wp.empty((self._num_instances, num_dofs, num_dofs), dtype=wp.float32, device=self.device)
+            )
+        coriolis_matrix = self._coriolis_matrix_ta.warp
+        source = self._coriolis_matrix_full_buf
+        # like ``gravity_compensation_forces``: Newton takes its scratch from Warp's stream-ordered mempool
+        self._root_view.eval_coriolis_matrix(self._backend_manager.backend.state_0, C=source)
+        joint_ordering = self.joint_ordering
+        self._read_launch_cache.launch(
+            ("coriolis_matrix", source.ptr),
+            wp.launch,
+            articulation_kernels.gather_mass_matrix_rows,
+            dim=coriolis_matrix.shape,
+            inputs=[
+                source,
+                self._jacobian_view_art_ids,
+                joint_ordering.user_to_backend if joint_ordering is not None else None,
+                self._num_base_dofs,
+                joint_ordering is not None,
+            ],
+            outputs=[coriolis_matrix],
+        )
+        return self._coriolis_matrix_ta
+
+    @property
     def gravity_compensation_forces(self) -> ProxyArray:
         """See :attr:`isaaclab.assets.BaseArticulationData.gravity_compensation_forces`.
 
@@ -1882,6 +1923,7 @@ class ArticulationData(BaseArticulationData):
         self._jacobian_view_art_ids = self._root_view.articulation_ids.reshape((-1,))
         self._jacobian_buf_flat: wp.array | None = None
         self._mass_matrix_full_buf: wp.array | None = None
+        self._coriolis_matrix_full_buf: wp.array | None = None
         self._gravity_force_full_buf: wp.array | None = None
         self._bias_gravity_full_buf: wp.array | None = None
         self._bias_coriolis_full_buf: wp.array | None = None
@@ -1920,6 +1962,7 @@ class ArticulationData(BaseArticulationData):
         self._body_com_jacobian_w_ta: ProxyArray | None = None
         self._body_link_jacobian_w_ta: ProxyArray | None = None
         self._mass_matrix_ta: ProxyArray | None = None
+        self._coriolis_matrix_ta: ProxyArray | None = None
         self._gravity_compensation_forces_ta: ProxyArray | None = None
         self._generalized_bias_forces_ta: ProxyArray | None = None
 
